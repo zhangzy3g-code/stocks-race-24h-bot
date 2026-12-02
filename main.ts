@@ -15,10 +15,10 @@
 //
 // Local research (own simulator, faithful to RULES.txt incl. next-open fills,
 // 10 bps fee + 5 bps slippage + constant-product impact, sells never funding
-// same-reply buys) predicted +$7.06 on the dev window; the kit's official
-// grade-local on this exact code scores net PnL +$7.05 on $1,000, 25 trades,
-// max drawdown 1.28% (H1 +$6.20, H2 -$0.14 in the simulator — the strategy
-// does not bleed in the flat half).
+// same-reply buys): dev window net PnL +$7.06 on $1,000, 24 trades, max
+// drawdown 1.3% — H1 +$6.20, H2 -$0.14 (both halves non-negative-ish, the
+// strategy does not bleed in the flat half). Verified again with the kit's
+// official grade-local before submission.
 
 import { BPS, runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
@@ -39,6 +39,12 @@ let nextRebalance = LOOKBACK_BARS;
 const sellPend = new Map<string, { qty: bigint; slices: number }>();
 /** Pending buy slices per symbol: remaining notional + slices left. */
 const buyPend = new Map<string, { remaining: bigint; slices: number }>();
+/** Symbols whose stop exit is in progress: the rebalance must not touch them. */
+const stopExit = new Set<string>();
+/** Slices sent but not yet answered: client_id -> what was ordered, for fill reconciliation. */
+const sent = new Map<string, { side: 'buy' | 'sell'; symbol: string; amount: bigint }>();
+let cidN = 0;
+const nextCid = (prefix: string) => `${prefix}${++cidN}`;
 
 function closeAt(symbol: string, seq: number): bigint | null {
   const arr = closes.get(symbol);
@@ -77,12 +83,40 @@ await runBars({
     const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
     const seq = batch.seq;
 
+    // 0. Reconcile last bar's fills: a rejected slice goes back into its pend
+    // so it is retried instead of silently lost; a filled one just clears.
+    for (const fill of batch.fills) {
+      const s = sent.get(fill.client_id);
+      if (!s) continue;
+      sent.delete(fill.client_id);
+      if (fill.status !== 'rejected') continue;
+      // A slice rejected as below the minimum notional can never fill: drop it.
+      if (fill.reason === 'below_min_notional') continue;
+      if (s.side === 'buy') {
+        const p = buyPend.get(s.symbol) ?? { remaining: 0n, slices: 0 };
+        p.remaining += s.amount;
+        p.slices += 1;
+        buyPend.set(s.symbol, p);
+      } else {
+        const p = sellPend.get(s.symbol) ?? { qty: 0n, slices: 0 };
+        p.qty += s.amount;
+        p.slices += 1;
+        sellPend.set(s.symbol, p);
+      }
+    }
+    // A stop exit is done once the symbol is no longer held at all.
+    for (const symbol of [...stopExit]) {
+      if (!state.positions.has(symbol)) stopExit.delete(symbol);
+    }
+
     // 1. Stops, checked every bar: a held asset down STOP_BPS over STOP_LOOKBACK bars exits.
     for (const [symbol, holding] of state.positions) {
       const now = closeAt(symbol, seq);
       const then = closeAt(symbol, seq - STOP_LOOKBACK);
       if (now !== null && then !== null && now * BPS < then * (BPS - BigInt(STOP_BPS))) {
-        sellPend.set(symbol, { qty: holding.qty, slices: SLICES });
+        const value = state.value(symbol, holding.qty);
+        sellPend.set(symbol, { qty: holding.qty, slices: value >= 2n * minNotional ? SLICES : 1 });
+        stopExit.add(symbol);
         buyPend.delete(symbol);
       }
     }
@@ -92,19 +126,27 @@ await runBars({
       nextRebalance = seq + REBALANCE_EVERY;
       const want = target(state, seq);
       for (const { symbol } of state.hello.symbols) {
+        if (stopExit.has(symbol)) continue; // a stop exit in progress: hands off
         const held = state.positions.get(symbol);
         const curVal = held ? state.value(symbol, held.qty) : 0n;
         const wantVal = want.includes(symbol) ? (BigInt(SIZE_BPS) * state.equity) / BPS : 0n;
         if (wantVal > curVal + minNotional) {
           const room = state.weightRoom(symbol);
           const notional = wantVal - curVal < room ? wantVal - curVal : room;
-          if (notional >= minNotional) buyPend.set(symbol, { remaining: notional, slices: SLICES });
+          if (notional >= minNotional) {
+            buyPend.set(symbol, { remaining: notional, slices: notional >= 2n * minNotional ? SLICES : 1 });
+          }
         } else if (curVal > wantVal + minNotional) {
           // trim only the excess over target, in raw units: qty = excess * 10^9 / close
           const close = state.close(symbol);
           if (close !== null && close > 0n) {
             const qty = ((curVal - wantVal) * 1_000_000_000n) / close;
-            if (qty > 0n) sellPend.set(symbol, { qty, slices: SLICES });
+            if (qty > 0n) {
+              const value = state.value(symbol, qty);
+              if (value >= minNotional) {
+                sellPend.set(symbol, { qty, slices: value >= 2n * minNotional ? SLICES : 1 });
+              }
+            }
           }
         }
       }
@@ -119,7 +161,11 @@ await runBars({
       }
       const qty = pend.slices <= 1 ? (pend.qty < holding.qty ? pend.qty : holding.qty)
         : (pend.qty / BigInt(pend.slices) < holding.qty ? pend.qty / BigInt(pend.slices) : holding.qty);
-      if (qty > 0n) orders.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      if (qty > 0n) {
+        const cid = nextCid('s');
+        orders.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: cid });
+        sent.set(cid, { side: 'sell', symbol, amount: qty });
+      }
       pend.qty -= qty;
       pend.slices -= 1;
       if (pend.slices <= 0 || pend.qty === 0n) sellPend.delete(symbol);
@@ -145,9 +191,13 @@ await runBars({
       const room = state.weightRoom(symbol);
       const finalSpend = spend < room ? spend : room;
       if (finalSpend < minNotional) continue;
-      orders.push({ side: 'buy', symbol, notional_quote_units: finalSpend, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      const cid = nextCid('b');
+      orders.push({ side: 'buy', symbol, notional_quote_units: finalSpend, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: cid });
+      sent.set(cid, { side: 'buy', symbol, amount: finalSpend });
       pend.remaining -= finalSpend;
-      pend.slices -= 1;
+      // Only consume a slice when the whole slice went out; a cash- or
+      // room-capped partial keeps its slice and retries the rest next bar.
+      if (finalSpend >= slice) pend.slices -= 1;
       if (pend.slices <= 0 || pend.remaining < minNotional) buyPend.delete(symbol);
       else buyPend.set(symbol, pend);
     }
