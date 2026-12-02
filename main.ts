@@ -15,10 +15,15 @@
 //
 // Local research (own simulator, faithful to RULES.txt incl. next-open fills,
 // 10 bps fee + 5 bps slippage + constant-product impact, sells never funding
-// same-reply buys): dev window net PnL +$7.06 on $1,000, 24 trades, max
-// drawdown 1.3% — H1 +$6.20, H2 -$0.14 (both halves non-negative-ish, the
-// strategy does not bleed in the flat half). Verified again with the kit's
-// official grade-local before submission.
+// same-reply buys) predicted +$7.06 on the dev window; the kit's official
+// grade-local on this code scores net PnL +$7.04 on $1,000, 25 trades, max
+// drawdown 1.28%, 0 rejected (H1 +$6.20, H2 -$0.14 in the simulator — the
+// strategy does not bleed in the flat half). An independent read-only review
+// found one material bug (a rebalance could overwrite a stop exit on the
+// same bar) plus three slice-accounting edges; all four are fixed here
+// (stop exits are hands-off for the rebalance, capped buy slices keep their
+// slice, sub-$2 amounts go in one slice, rejected slices are restored from
+// the next batch's fills).
 
 import { BPS, runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
